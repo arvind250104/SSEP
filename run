@@ -1,0 +1,129 @@
+import numpy as np
+import csv
+import matplotlib.pyplot as plt
+from dataclasses import dataclass
+
+@dataclass
+class OpenSSEP:
+    L: int
+    alpha: float
+    gamma: float
+    beta: float
+    delta: float
+    tau0: np.ndarray
+    seed: int | None = None
+
+    def __post_init__(self):
+        self.rng = np.random.default_rng(self.seed)
+        self.tau = self.tau0.copy()
+        self.t = 0.0
+        self.Q_left = 0
+        # sets of available hops
+        self.right_hops = set(i for i in range(self.L - 1)
+                              if self.tau[i]==1 and self.tau[i+1]==0)
+        self.left_hops  = set(j for j in range(1,self.L)
+                              if self.tau[j]==1 and self.tau[j-1]==0)
+
+    def _update_hop_after_occupation_change(self, idx:int) -> None:
+        # update possible right/left hops around site idx
+        if idx>0:
+            if self.tau[idx]==1 and self.tau[idx-1]==0: self.left_hops.add(idx)
+            else: self.left_hops.discard(idx)
+        if idx<self.L-1:
+            j = idx+1
+            if self.tau[j]==1 and self.tau[j-1]==0: self.left_hops.add(j)
+            else: self.left_hops.discard(j)
+        if idx<self.L-1:
+            if self.tau[idx]==1 and self.tau[idx+1]==0: self.right_hops.add(idx)
+            else: self.right_hops.discard(idx)
+        if idx>0:
+            i = idx-1
+            if self.tau[i]==1 and self.tau[i+1]==0: self.right_hops.add(i)
+            else: self.right_hops.discard(i)
+
+    def _inject_left(self):
+        self.tau[0] = 1; self.Q_left += 1; self._update_hop_after_occupation_change(0)
+    def _remove_left(self):
+        self.tau[0] = 0; self.Q_left -= 1; self._update_hop_after_occupation_change(0)
+    def _inject_right(self):
+        self.tau[-1] = 1; self._update_hop_after_occupation_change(self.L-1)
+    def _remove_right(self):
+        self.tau[-1] = 0; self._update_hop_after_occupation_change(self.L-1)
+    def _hop_right(self,i):
+        self.tau[i], self.tau[i+1] = 0,1
+        self._update_hop_after_occupation_change(i)
+        self._update_hop_after_occupation_change(i+1)
+    def _hop_left(self,j):
+        self.tau[j], self.tau[j-1] = 0,1
+        self._update_hop_after_occupation_change(j)
+        self._update_hop_after_occupation_change(j-1)
+
+    def run(self,T,sample_interval):
+        rho_timeint = np.zeros(self.L); J_samples=[]; Q_samples=[]
+        next_sample = sample_interval
+        while self.t < T:
+            events=[]; rates=[]
+            # build event list and rates
+            if self.tau[0]==0 and self.alpha>0:
+                events.append(('inject_left',None)); rates.append(self.alpha)
+            elif self.tau[0]==1 and self.gamma>0:
+                events.append(('remove_left',None)); rates.append(self.gamma)
+            if self.tau[-1]==0 and self.delta>0:
+                events.append(('inject_right',None)); rates.append(self.delta)
+            elif self.tau[-1]==1 and self.beta>0:
+                events.append(('remove_right',None)); rates.append(self.beta)
+            for i in self.right_hops: events.append(('hop_right',i)); rates.append(1.0)
+            for j in self.left_hops:  events.append(('hop_left',j));  rates.append(1.0)
+            R = sum(rates)
+            if R==0: break
+            dt = self.rng.exponential(1.0/R)
+            # accumulate density
+            rho_timeint += self.tau*dt
+            self.t += dt
+            # choose event
+            u = self.rng.random()*R; cum=0.0
+            for (ev,par), rate in zip(events,rates):
+                cum += rate
+                if u<=cum:
+                    if   ev=='inject_left':  self._inject_left()
+                    elif ev=='remove_left':  self._remove_left()
+                    elif ev=='inject_right': self._inject_right()
+                    elif ev=='remove_right': self._remove_right()
+                    elif ev=='hop_right':    self._hop_right(par)
+                    elif ev=='hop_left':     self._hop_left(par)
+                    break
+            # sample current
+            if self.t>=next_sample:
+                Q_current = self.Q_left
+                J_samples.append(Q_current/self.t)
+                Q_samples.append(Q_current)
+                next_sample += sample_interval
+        rho_avg = rho_timeint/self.t
+        J_mean = self.Q_left/self.t
+        return rho_avg, J_mean, J_samples
+
+# helper: initial configuration drawn from theoretical linear profile
+def generate_initial_configuration(L,rho_a,rho_b,rng):
+    positions=(np.arange(L)+0.5)/L
+    densities=(1-positions)*rho_a+positions*rho_b
+    return (rng.random(L) < densities).astype(np.int8)
+
+# run simulation
+L=150; alpha=1.0; gamma=0.0; beta=1.0; delta=0.0; T=50000.0; sample_interval=5000.0
+rho_a=1.0; rho_b=0.0
+rng=np.random.default_rng(42)
+tau0=generate_initial_configuration(L,rho_a,rho_b,rng)
+sim=OpenSSEP(L,alpha,gamma,beta,delta,tau0,seed=42)
+rho_avg,J_mean,J_samples=sim.run(T,sample_interval)
+
+# theoretical quantities
+positions=(np.arange(L)+0.5)/L
+rho_theory=(1-positions)*rho_a+positions*rho_b
+J_theory=(rho_a-rho_b)/L
+
+# differences
+max_abs_dev=np.max(np.abs(rho_avg-rho_theory))
+J_samples_mean=np.mean(J_samples)
+J_samples_var=np.var(J_samples,ddof=1)
+
+# write results to CSV and plot (omitted here for brevity)
